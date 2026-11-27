@@ -1,13 +1,16 @@
 // png-squeeze-01-run-20261127: lossless PNG squeezer for 1280x720 screenshots.
 // Pipeline: decode -> analyse -> colour-type/palette forms -> per-row filter screen
-// (fixed / min-sum / fewest-pairs / brute-force with zlib cost; palette forms skip
-// brute force) -> custom optimal-parsing DEFLATE ("zopt", zopfli-style: hash-chain
-// matching with the cheapest distance per match length, DP optimal parse, iterated
-// Huffman lengths keeping the best round, fixed-vs-dynamic-vs-stored per block),
-// keeping the smaller of the custom stream and zlib level 9 per instance. zopt runs
-// on the adaptively filtered candidates within 5% of the screening winner (at most
-// two) and on a small (<=1 MiB) fixed-filter winner. Node built-ins only, no network,
-// no clock, no randomness: the same input always writes the same bytes.
+// (fixed-0 / brute-force with zlib cost; palette forms fixed-0 only) -> custom
+// optimal-parsing DEFLATE ("zopt", zopfli-style: hash-chain matching with the
+// cheapest distance per match length, DP optimal parse, iterated Huffman lengths
+// keeping the best round, fixed-vs-dynamic-vs-stored per block), keeping the
+// smaller of the custom stream and zlib level 9 per instance. zopt runs on the
+// brute candidate within 5% of the screening winner and on a small (<=1 MiB)
+// fixed-filter winner. v3: deep hash chains for the screening winner on small
+// data (palette <=1 MiB: depth 1024; grey <=1 MiB: depth 512) — deep chains find
+// far-down matches depth 64 misses (i005 fixed-0: -4.1% at depth 64, +9.8% at
+// 1024). Other candidates and big data run at depth 64. Node built-ins only, no
+// network, no clock, no randomness: the same input always writes the same bytes.
 // MIT License.
 import { inflateSync, deflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -324,7 +327,7 @@ function paletteForm(rgba, colours, order) {
   return { plte, trns, indices };
 }
 
-const FILTERS_CHANNELS = [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'];
+const FILTERS_CHANNELS = [0, 'brute']; // v3: fixed 1-4 / minsum / pairs never win a final; brute dominates them
 
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
@@ -334,7 +337,7 @@ function formsOf(rgba) {
       const p = paletteForm(rgba, colours, order);
       forms.push({
         colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns,
-        filters: order === 'count' ? [0] : [0, 'minsum'],
+        filters: [0], // v3: palette minsum never wins (fixed-0 dominates on flat images)
       });
     }
     if (!grey) return forms;
@@ -473,7 +476,7 @@ function screenForm(form, width, height) {
   for (const choice of form.filters) {
     const data = raws.get(choice);
     const zlib = deflateSync(data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
-    out.push({ form, choice, data, bytes: zlib.length + chunkBytes(form) });
+    out.push({ form, choice, data, bytes: zlib.length + chunkBytes(form), z9stream: zlib });
   }
   return out;
 }
@@ -965,11 +968,23 @@ for (const id of readdirSync(I).sort()) {
   if (typeof best.choice === 'number' && best.data.length <= 1048576
     && !zcands.some((c) => c.form === best.form && c.choice === best.choice)) zcands.push(best);
   let bestTotal = Infinity, bestForm = best.form, bestIdat = null;
+  // v3 depth policy: the screening winner gets a deep hash-chain search when its
+  // data is small (<=1 MiB) — deep chains find far-down matches in flat/grey
+  // data that depth 64 misses (i005 fixed-0: -4.1% at depth 64, +9.8% at 1024).
+  // Other candidates run at the v2 depth 64. Big data (>1 MiB) stays at 64:
+  // deep chains there cost more time than the bytes they save.
+  const policyDepth = (cand) => {
+    if (cand.data.length > 1048576) return [64, 128];
+    if (cand.form.colourType === 3) return [1024, 258];
+    return [512, 258];
+  };
   const consider = (cand, runZopt) => {
-    const z9stream = deflateSync(cand.data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
+    const z9stream = cand.z9stream ?? deflateSync(cand.data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
     let idat = z9stream;
     let total = z9stream.length + chunkBytes(cand.form);
     if (runZopt) {
+      const [depth, nice] = cand === best ? policyDepth(cand) : [64, 128];
+      CHAIN_DEPTH = depth; NICE_LEN = nice;
       const zo = zoptDeflate(cand.data, ZOPT_BLOCK, 4, true);
       if (zo.length + chunkBytes(cand.form) < total) { idat = zo; total = zo.length + chunkBytes(cand.form); }
     }
