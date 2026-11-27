@@ -1,10 +1,13 @@
 // png-squeeze-01-run-20261127: lossless PNG squeezer for 1280x720 screenshots.
 // Pipeline: decode -> analyse -> colour-type/palette forms -> per-row filter screen
-// (fixed / min-sum / fewest-pairs / brute-force with zlib cost) -> custom optimal-parsing
-// DEFLATE ("zopt", zopfli-style: hash-chain lazy matching + DP optimal parse + iterated
-// Huffman lengths + block splitting, fixed-vs-dynamic per block), keeping the smaller of
-// the custom stream and zlib level 9 per instance. Node built-ins only, no network, no
-// clock, no randomness: the same input always writes the same bytes.
+// (fixed / min-sum / fewest-pairs / brute-force with zlib cost; palette forms skip
+// brute force) -> custom optimal-parsing DEFLATE ("zopt", zopfli-style: hash-chain
+// matching with the cheapest distance per match length, DP optimal parse, iterated
+// Huffman lengths keeping the best round, fixed-vs-dynamic-vs-stored per block),
+// keeping the smaller of the custom stream and zlib level 9 per instance. zopt runs
+// on the adaptively filtered candidates within 5% of the screening winner (at most
+// two) and on a small (<=1 MiB) fixed-filter winner. Node built-ins only, no network,
+// no clock, no randomness: the same input always writes the same bytes.
 // MIT License.
 import { inflateSync, deflateSync, constants } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -331,7 +334,7 @@ function formsOf(rgba) {
       const p = paletteForm(rgba, colours, order);
       forms.push({
         colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns,
-        filters: order === 'count' ? [0] : [0, 'minsum', 'brute'],
+        filters: order === 'count' ? [0] : [0, 'minsum'],
       });
     }
     if (!grey) return forms;
@@ -658,8 +661,14 @@ function rleLengths(lengths) {
 }
 
 /** Hash-chain longest-match search for one block; returns bestLen/bestDist per position. */
-const CHAIN_DEPTH = 64;
-const NICE_LEN = 128;
+let CHAIN_DEPTH = 64;
+let NICE_LEN = 128;
+
+// Candidate lengths the DP considers. For each, dmin[k] is the smallest distance
+// at which a match of at least CAND_LENS[k] bytes exists (0 = none). The hash
+// chain is walked nearest-first, so the first candidate reaching a threshold
+// sets its minimum distance; thresholds fill as a prefix, O(1) amortised.
+const CAND_LENS = [3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 258];
 
 function findMatches(data) {
   const n = data.length;
@@ -667,16 +676,20 @@ function findMatches(data) {
   const prev = new Int32Array(n).fill(-1);
   const bestLen = new Uint16Array(n);
   const bestDist = new Int32Array(n);
+  const dmin = new Uint16Array(CAND_LENS.length * n);
   for (let i = 0; i + 2 < n; i++) {
     const h = ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 32767;
     let cand = head[h];
-    let len = 0, dist = 0, d = 0;
+    let len = 0, dist = 0, d = 0, filled = 0;
     const maxLen = Math.min(258, n - i);
+    const base = CAND_LENS.length * i;
     while (cand >= 0 && d < CHAIN_DEPTH) {
       const distC = i - cand;
       if (distC > 32768) break;
+      if (len > 0 && len < maxLen && data[cand + len] !== data[i + len]) { cand = prev[cand]; d++; continue; }
       let l = 0;
       while (l < maxLen && data[cand + l] === data[i + l]) l++;
+      while (filled < CAND_LENS.length && CAND_LENS[filled] <= l) { dmin[base + filled] = distC; filled++; }
       if (l > len) {
         len = l; dist = distC;
         if (l >= 258 || l >= NICE_LEN) break;
@@ -686,7 +699,7 @@ function findMatches(data) {
     bestLen[i] = len; bestDist[i] = dist;
     prev[i] = head[h]; head[h] = i;
   }
-  return { bestLen, bestDist };
+  return { bestLen, bestDist, dmin };
 }
 
 /** Lazy-matching tokenization from precomputed matches. Tokens: {lit} or {len, dist}. */
@@ -719,7 +732,7 @@ function tokenFrequencies(toks) {
 const DP_CANDS = [3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192];
 
 /** Optimal-parse DP with the given code lengths; returns the token stream. */
-function dpParse(data, bestLen, bestDist, litLen, distLen) {
+function dpParse(data, bestLen, bestDist, litLen, distLen, dmin) {
   const n = data.length;
   const lenCost = new Float64Array(259);
   for (let l = 3; l <= 258; l++) { const s = lenSymbol(l); lenCost[l] = litLen[s[0]] + LEN_EXTRA[s[0] - 257]; }
@@ -730,24 +743,28 @@ function dpParse(data, bestLen, bestDist, litLen, distLen) {
   const mlen = new Int16Array(n + 1);
   const mdist = new Int32Array(n + 1);
   cost[0] = 0;
+  // For each candidate length, the cheapest distance achieving at least it.
+  // The DP tries every length with its own best distance, plus the single
+  // longest match at its own distance as the exact-length fallback.
   for (let i = 0; i < n; i++) {
     const ci = cost[i];
     if (ci === Infinity) continue;
     const lc = ci + litLen[data[i]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; from[i + 1] = i; mlen[i + 1] = 0; }
-    const L = bestLen[i];
-    if (L >= 3) {
-      const dc = distCost[bestDist[i]];
+    if (dmin) {
+      const base = CAND_LENS.length * i;
       for (let k = 0; k < DP_CANDS.length; k++) {
+        const D = dmin[base + k];
+        if (D === 0) continue;
         const l = DP_CANDS[k];
-        if (l > L) break;
-        const c = ci + lenCost[l] + dc;
-        if (c < cost[i + l]) { cost[i + l] = c; from[i + l] = i; mlen[i + l] = l; mdist[i + l] = bestDist[i]; }
+        const c = ci + lenCost[l] + distCost[D];
+        if (c < cost[i + l]) { cost[i + l] = c; from[i + l] = i; mlen[i + l] = l; mdist[i + l] = D; }
       }
-      if (L !== 192 && L !== 128 && L !== 96 && L !== 64 && L !== 48 && L !== 32 && L !== 24 && L !== 16 && L !== 12 && L !== 8 && L !== 6 && L !== 5 && L !== 4 && L !== 3) {
-        const c = ci + lenCost[L] + dc;
-        if (c < cost[i + L]) { cost[i + L] = c; from[i + L] = i; mlen[i + L] = L; mdist[i + L] = bestDist[i]; }
-      }
+    }
+    const L = bestLen[i];
+    if (L >= 3 && L !== 192 && L !== 128 && L !== 96 && L !== 64 && L !== 48 && L !== 32 && L !== 24 && L !== 16 && L !== 12 && L !== 8 && L !== 6 && L !== 5 && L !== 4 && L !== 3) {
+      const c = ci + lenCost[L] + distCost[bestDist[i]];
+      if (c < cost[i + L]) { cost[i + L] = c; from[i + L] = i; mlen[i + L] = L; mdist[i + L] = bestDist[i]; }
     }
   }
   const toks = [];
@@ -870,16 +887,26 @@ function writeStoredBlock(main, data, isLast) {
 const ZOPT_BLOCK = 1048576;
 
 /** One block of filtered data -> the smallest of dynamic / fixed / stored, into main. */
-function encodeBlock(main, data, isLast) {
-  const { bestLen, bestDist } = findMatches(data);
+function encodeBlock(main, data, isLast, rounds = 2, useAlt = false) {
+  const { bestLen, bestDist, dmin } = findMatches(data);
   let toks = lazyTokenize(data, bestLen, bestDist);
-  // Two rounds of: lengths from token frequencies -> optimal parse.
-  for (let round = 0; round < 2; round++) {
+  let bestToks = toks, bestBits = Infinity;
+  const measure = (t) => {
+    const bw = new BitWriter(4096 + t.length * 3);
+    encodeDynamicBlock(bw, t, isLast);
+    return bitLength(bw);
+  };
+  bestBits = measure(toks);
+  // `rounds` of: lengths from token frequencies -> optimal parse; keep the best.
+  for (let round = 0; round < rounds; round++) {
     const { litFreq, distFreq } = tokenFrequencies(toks);
     const litLen = lengthLimitedLengths(litFreq, 15);
     const distLen = lengthLimitedLengths(distFreq, 15);
-    toks = dpParse(data, bestLen, bestDist, litLen, distLen);
+    toks = dpParse(data, bestLen, bestDist, litLen, distLen, useAlt ? dmin : null);
+    const bits = measure(toks);
+    if (bits < bestBits) { bestBits = bits; bestToks = toks; }
   }
+  toks = bestToks;
   const dyn = new BitWriter(4096 + toks.length * 3);
   encodeDynamicBlock(dyn, toks, isLast);
   const fix = new BitWriter(4096 + toks.length * 3);
@@ -893,12 +920,12 @@ function encodeBlock(main, data, isLast) {
 }
 
 /** Full zlib stream (header + deflate blocks + adler32) of filtered data. */
-function zoptDeflate(data) {
+function zoptDeflate(data, blockSize = ZOPT_BLOCK, rounds = 2, useAlt = false) {
   const bw = new BitWriter(data.length + 65536);
   let offset = 0;
   while (offset < data.length) {
-    const end = Math.min(data.length, offset + ZOPT_BLOCK);
-    encodeBlock(bw, data.subarray(offset, end), end === data.length);
+    const end = Math.min(data.length, offset + blockSize);
+    encodeBlock(bw, data.subarray(offset, end), end === data.length, rounds, useAlt);
     offset = end;
   }
   bw.align();
@@ -918,18 +945,40 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
   const image = decodePng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
   const cands = screenCandidates(image.rgba, image.width, image.height);
-  const c = cands[0];
-  const z9 = deflateSync(c.data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
-  // The optimal-parse encoder only ever beats zlib-9 on adaptively filtered
-  // data (minsum/pairs/brute): on a fixed-filter winner its global tables
-  // and single longest-match-per-position lose to zlib-9's adaptive block
-  // splitting on every practice image (by 0.2-7%), while costing seconds.
-  // Skip it there: a fixed work budget per image, never the clock.
-  let idat = z9;
-  if (typeof c.choice !== 'number') {
-    const zo = zoptDeflate(c.data);
-    if (zo.length < z9.length) idat = zo;
+  const best = cands[0];
+  // The optimal-parse encoder ("zopt") runs on adaptively filtered candidates
+  // (minsum/pairs/brute) within 5% of the screening winner under zlib-9, at
+  // most two of them. It beats zlib-9 there (per-length cheapest distances +
+  // iterated optimal parse). A fixed-filter winner also gets the treatment
+  // when its data is small (<=1 MiB), where the run is cheap and it sometimes
+  // wins (flat palette images). Per instance keep the smallest total.
+  const zcands = [];
+  const seen = new Set();
+  for (const c of cands) {
+    if (typeof c.choice === 'number') continue;
+    const k = `${c.form.colourType}:${c.choice}`;
+    if (seen.has(k)) continue;
+    if (c.bytes > best.bytes * 1.05) continue;
+    seen.add(k); zcands.push(c);
+    if (zcands.length >= 2) break;
   }
+  if (typeof best.choice === 'number' && best.data.length <= 1048576
+    && !zcands.some((c) => c.form === best.form && c.choice === best.choice)) zcands.push(best);
+  let bestTotal = Infinity, bestForm = best.form, bestIdat = null;
+  const consider = (cand, runZopt) => {
+    const z9stream = deflateSync(cand.data, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
+    let idat = z9stream;
+    let total = z9stream.length + chunkBytes(cand.form);
+    if (runZopt) {
+      const zo = zoptDeflate(cand.data, ZOPT_BLOCK, 4, true);
+      if (zo.length + chunkBytes(cand.form) < total) { idat = zo; total = zo.length + chunkBytes(cand.form); }
+    }
+    if (total < bestTotal) { bestTotal = total; bestForm = cand.form; bestIdat = idat; }
+  };
+  for (const c of zcands) consider(c, true);
+  // The screening winner, if it was not among the zopt candidates, still gets
+  // its zlib-9 stream considered.
+  if (!zcands.includes(best)) consider(best, false);
   mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'image.png'), pngOfForm(image.width, image.height, c.form, idat));
+  writeFileSync(join(O, id, 'image.png'), pngOfForm(image.width, image.height, bestForm, bestIdat));
 }
